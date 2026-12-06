@@ -1,10 +1,8 @@
--- Beekeepers Auto Farm v4.8
--- Changes from v4.7:
---   - Quest claim: now also chats with NPCs whose next quest hasn't been claimed yet
---     (subquest in Questlines but missing from d.Quests = needs claiming via dialogue)
---   - Quest NPC whitelist: set ALLOWED_NPCS to only interact with specific NPCs
---   - Mob region whitelist: set ALLOWED_MOB_REGIONS to only fight mobs in unlocked areas
---     (defaults to regions a level-29 player can reach; edit as you unlock more)
+-- Beekeepers Auto Farm v4.10
+-- Changes from v4.9:
+--   - Field patrol now uses Humanoid:MoveTo (real walking) instead of tweening
+--   - Token collection still redirects instantly with no delay
+--   - Tween speed slider now only affects hive/mob/NPC travel, not field walking
 
 if _G.AutoFarmStop then _G.AutoFarmStop() task.wait(0.4) end
 local gui = game.Players.LocalPlayer.PlayerGui:FindFirstChild("AutoFarmGUI")
@@ -32,10 +30,10 @@ _G.FarmConfig = {
     autoToken     = true,
     patternMode   = "Zigzag",         -- "Zigzag", "Circle", "Grid", "Random"
     fullThreshold = 0.97,
-    tweenSpeed    = 80,
+    tweenSpeed    = 180,
     swingInterval = 0.5,
-    autoQuest     = true,
-    autoMob       = true,
+    autoQuest     = false,
+    autoMob       = false,
 }
 
 -- Set to nil to allow ALL NPCs, or list specific NPC names to restrict.
@@ -410,7 +408,7 @@ end
 -- ── GUI ───────────────────────────────────────────────────────────────────────
 local sg=Instance.new("ScreenGui"); sg.Name="AutoFarmGUI"; sg.ResetOnSpawn=false
 sg.ZIndexBehavior=Enum.ZIndexBehavior.Sibling; sg.Parent=player.PlayerGui
-local fr=Instance.new("Frame"); fr.Size=UDim2.new(0,320,0,420); fr.Position=UDim2.new(0,10,0,10)
+local fr=Instance.new("Frame"); fr.Size=UDim2.new(0,320,0,446); fr.Position=UDim2.new(0,10,0,10)
 fr.BackgroundColor3=Color3.fromRGB(20,20,30); fr.BorderSizePixel=0; fr.Active=true; fr.Draggable=true; fr.Parent=sg
 Instance.new("UICorner",fr).CornerRadius=UDim.new(0,8)
 local function lbl(tx,x,y,w,h,sz,col,par)
@@ -427,7 +425,7 @@ local tb=Instance.new("Frame"); tb.Size=UDim2.new(1,0,0,36); tb.BackgroundColor3
 tb.BorderSizePixel=0; tb.Parent=fr; Instance.new("UICorner",tb).CornerRadius=UDim.new(0,8)
 local fx=Instance.new("Frame"); fx.Size=UDim2.new(1,0,0,10); fx.Position=UDim2.new(0,0,1,-10)
 fx.BackgroundColor3=Color3.fromRGB(255,180,0); fx.BorderSizePixel=0; fx.Parent=tb
-lbl("🐝  Beekeepers Auto Farm  v4.8",0,0,320,36,14,Color3.fromRGB(30,20,0),tb)
+lbl("🐝  Beekeepers Auto Farm  v4.9",0,0,320,36,14,Color3.fromRGB(30,20,0),tb)
 local statusL=lbl("Status: initializing...",10,44,300,18,12,Color3.fromRGB(100,255,100))
 local nectarL=lbl("Nectar: --",10,62,300,18,12,Color3.fromRGB(255,200,80))
 local function setStatus(s) if statusL then statusL.Text="Status: "..s end end
@@ -448,31 +446,45 @@ local function updTr() local t=_G.FarmConfig.travelMethod=="Tween"
     pfB.BackgroundColor3=not t and Color3.fromRGB(0,120,255) or Color3.fromRGB(50,50,70) end
 twB.MouseButton1Click:Connect(function() _G.FarmConfig.travelMethod="Tween" updTr() end)
 pfB.MouseButton1Click:Connect(function() _G.FarmConfig.travelMethod="Pathfinding" updTr() end); updTr()
+-- Speed slider
+lbl("SPEED (st/s)",10,169,100,16,11,Color3.fromRGB(150,150,180))
+local speedSteps={20,30,40,50,60,70,80,90,100,120,140,160,180,200}
+local speedIdx=7  -- default index pointing to 80
+for i,v in ipairs(speedSteps) do if v==_G.FarmConfig.tweenSpeed then speedIdx=i end end
+local speedL=lbl(tostring(_G.FarmConfig.tweenSpeed),115,169,80,16,12,Color3.fromRGB(255,220,100))
+local spL=btn("◀",195,169,52,16,Color3.fromRGB(50,50,70))
+local spR=btn("▶",251,169,52,16,Color3.fromRGB(50,50,70))
+local function updSpeed()
+    _G.FarmConfig.tweenSpeed=speedSteps[speedIdx]
+    speedL.Text=tostring(speedSteps[speedIdx])
+end
+spL.MouseButton1Click:Connect(function() speedIdx=math.max(1,speedIdx-1) updSpeed() end)
+spR.MouseButton1Click:Connect(function() speedIdx=math.min(#speedSteps,speedIdx+1) updSpeed() end)
 local pats={"Zigzag","Circle","Grid","Random"}; local pi=1
 for i,p in ipairs(pats) do if p==_G.FarmConfig.patternMode then pi=i end end
-local pdL=lbl(_G.FarmConfig.patternMode,55,191,190,20,12,Color3.fromRGB(180,255,180))
-local ppL=btn("◀",10,191,42,20,Color3.fromRGB(50,50,70)); local ppR=btn("▶",268,191,42,20,Color3.fromRGB(50,50,70))
-lbl("PATROL PATTERN",10,173,150,16,11,Color3.fromRGB(150,150,180))
+local pdL=lbl(_G.FarmConfig.patternMode,55,217,190,20,12,Color3.fromRGB(180,255,180))
+local ppL=btn("◀",10,217,42,20,Color3.fromRGB(50,50,70)); local ppR=btn("▶",268,217,42,20,Color3.fromRGB(50,50,70))
+lbl("PATROL PATTERN",10,199,150,16,11,Color3.fromRGB(150,150,180))
 ppL.MouseButton1Click:Connect(function() pi=((pi-2)%#pats)+1 _G.FarmConfig.patternMode=pats[pi] pdL.Text=pats[pi] rebuildWaypoints(true) end)
 ppR.MouseButton1Click:Connect(function() pi=(pi%#pats)+1 _G.FarmConfig.patternMode=pats[pi] pdL.Text=pats[pi] rebuildWaypoints(true) end)
-lbl("OPTIONS",10,219,60,16,11,Color3.fromRGB(150,150,180))
+lbl("OPTIONS",10,245,60,16,11,Color3.fromRGB(150,150,180))
 local function tog(label,x,y,get,set)
     local b=btn(label..": "..(get() and "ON" or "OFF"),x,y,94,22,get() and Color3.fromRGB(0,160,80) or Color3.fromRGB(120,40,40))
     b.MouseButton1Click:Connect(function() set(not get()) b.Text=label..": "..(get() and "ON" or "OFF") b.BackgroundColor3=get() and Color3.fromRGB(0,160,80) or Color3.fromRGB(120,40,40) end) end
-tog("Auto Swing",10,235,function() return _G.FarmConfig.autoSwing  end,function(v) _G.FarmConfig.autoSwing  =v end)
-tog("Tokens",   110,235,function() return _G.FarmConfig.autoToken  end,function(v) _G.FarmConfig.autoToken  =v end)
-tog("Bubbles",  210,235,function() return _G.FarmConfig.autoBubble end,function(v) _G.FarmConfig.autoBubble =v end)
-tog("Auto Quest",10,261,function() return _G.FarmConfig.autoQuest  end,function(v) _G.FarmConfig.autoQuest  =v end)
-tog("Auto Mob", 110,261,function() return _G.FarmConfig.autoMob    end,function(v) _G.FarmConfig.autoMob    =v end)
-local enB=btn("✅  ENABLED",10,295,300,28,Color3.fromRGB(0,160,80)); enB.TextSize=14
+tog("Auto Swing",10,261,function() return _G.FarmConfig.autoSwing  end,function(v) _G.FarmConfig.autoSwing  =v end)
+tog("Tokens",   110,261,function() return _G.FarmConfig.autoToken  end,function(v) _G.FarmConfig.autoToken  =v end)
+tog("Bubbles",  210,261,function() return _G.FarmConfig.autoBubble end,function(v) _G.FarmConfig.autoBubble =v end)
+tog("Auto Quest",10,287,function() return _G.FarmConfig.autoQuest  end,function(v) _G.FarmConfig.autoQuest  =v end)
+tog("Auto Mob", 110,287,function() return _G.FarmConfig.autoMob    end,function(v) _G.FarmConfig.autoMob    =v end)
+local enB=btn("✅  ENABLED",10,321,300,28,Color3.fromRGB(0,160,80)); enB.TextSize=14
 enB.MouseButton1Click:Connect(function() _G.FarmConfig.enabled=not _G.FarmConfig.enabled
     enB.Text=_G.FarmConfig.enabled and "✅  ENABLED" or "⏸  PAUSED"
     enB.BackgroundColor3=_G.FarmConfig.enabled and Color3.fromRGB(0,160,80) or Color3.fromRGB(100,100,0) end)
-local qL =lbl("Quests: checking...",10,328,300,16,10,Color3.fromRGB(180,180,220))
-local mL =lbl("Mobs: checking...",  10,344,300,16,10,Color3.fromRGB(220,180,180))
-local hpL=lbl("HP: --",            10,360,300,16,10,Color3.fromRGB(255,120,120))
-local dbL=lbl("",                  10,376,300,16,10,Color3.fromRGB(160,160,160))
-local qlL=lbl("",                  10,392,300,16,10,Color3.fromRGB(160,200,160))
+local qL =lbl("Quests: checking...",10,354,300,16,10,Color3.fromRGB(180,180,220))
+local mL =lbl("Mobs: checking...",  10,370,300,16,10,Color3.fromRGB(220,180,180))
+local hpL=lbl("HP: --",            10,386,300,16,10,Color3.fromRGB(255,120,120))
+local dbL=lbl("",                  10,402,300,16,10,Color3.fromRGB(160,160,160))
+local qlL=lbl("",                  10,418,300,16,10,Color3.fromRGB(160,200,160))
 
 -- ── Main loop ─────────────────────────────────────────────────────────────────
 task.spawn(function()
@@ -657,30 +669,34 @@ while running do
             _G.FarmConfig.targetField:match("^(%a+)"),_G.FarmConfig.patternMode,moveLabel))
 
         cancelTween()
-        local hrp2=getHRP(); if not hrp2 then continue end
+        local hum2=getHum(); local hrp2=getHRP(); if not hum2 or not hrp2 then continue end
         local dist2=(hrp2.Position-moveDest).Magnitude
-        if dist2 > 1 then
-            local t=TweenService:Create(hrp2,
-                TweenInfo.new(dist2/_G.FarmConfig.tweenSpeed, Enum.EasingStyle.Linear),
-                {CFrame=CFrame.new(moveDest)})
-            activeTween=t; t:Play()
-            local done=false; t.Completed:Connect(function() done=true activeTween=nil end)
-            while not done and running do
-                task.wait(0.25)
+        if dist2 > 2 then
+            -- Use real walking (Humanoid:MoveTo) so character animates in the field
+            hum2:MoveTo(moveDest)
+            local reached=false
+            local conn=hum2.MoveToFinished:Connect(function() reached=true end)
+            while not reached and running do
+                task.wait(0.1)
                 if _G.FarmConfig.autoSwing then trySwing() end
                 local d2=getData(); local p2=(d2.Storage or 0)/(d2.Capacity or 660000)
+                -- Abort walk for any priority event
                 if tick()<deathWaitUntil or tick()<postConvertWait
                     or (d2.Ephemeral and d2.Ephemeral.Converting) or doingQuest or killingMob
                     or p2>=_G.FarmConfig.fullThreshold then
-                    cancelTween(); break
+                    hum2:MoveTo(hrp2.Position) -- stop in place
+                    conn:Disconnect(); break
                 end
-                if _G.FarmConfig.autoToken and not moveLabel:find("wp") == false then
+                -- If walking to a waypoint and a token appears, redirect instantly (no pause)
+                if _G.FarmConfig.autoToken and moveLabel:find("wp") then
                     local tok2=getNearestToken(_G.FarmConfig.targetField)
-                    if tok2 and tok2.dist < 15 and tok2.dist < dist2*0.5 then
-                        cancelTween(); break
+                    if tok2 and tok2.dist < 20 then
+                        moveDest = tok2.pos + Vector3.new(0,2,0)
+                        hum2:MoveTo(moveDest)
                     end
                 end
             end
+            conn:Disconnect()
         end
     end
 
