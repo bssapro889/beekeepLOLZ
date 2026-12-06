@@ -1,0 +1,736 @@
+-- ============================================================
+--  Beekeepers Auto Farm v4.6
+--  Features:
+--    - Field patrol (Zigzag / Circle / Grid / Random)
+--    - Auto swing (Collector)
+--    - Auto bubble pop
+--    - Auto token collect
+--    - Auto convert (with 3s post-convert wait)
+--    - Auto quest turnin (uses Quests.Speaking signal)
+--    - Auto mob kill with dodge orbiting
+--    - HP display in GUI
+-- ============================================================
+
+if _G.AutoFarmStop then _G.AutoFarmStop() task.wait(0.4) end
+local gui = game.Players.LocalPlayer.PlayerGui:FindFirstChild("AutoFarmGUI")
+if gui then gui:Destroy() end
+
+local Players            = game.Players
+local player             = Players.LocalPlayer
+local TweenService       = game:GetService("TweenService")
+local PathfindingService = game:GetService("PathfindingService")
+local RunService         = game:GetService("RunService")
+local Network      = require(game.ReplicatedStorage.Shared.Network)
+local DataMod      = require(player.PlayerScripts.Client.Data)
+local SharedFields = require(game.ReplicatedStorage.Shared.Fields)
+local Quests       = require(player.PlayerScripts.Client.UI.Menus.Quests)
+
+-- ── Config (edit these values freely) ────────────────────────────────────────
+_G.FarmConfig = {
+    enabled       = true,
+    travelMethod  = "Tween",          -- "Tween" or "Pathfinding" (for hive/NPC travel)
+    targetField   = "Daffodil Field", -- default field to farm
+    autoSwing     = true,
+    autoBubble    = true,
+    autoToken     = true,
+    patternMode   = "Zigzag",         -- "Zigzag" | "Circle" | "Grid" | "Random"
+    fullThreshold = 0.97,             -- convert when storage >= 97%
+    tweenSpeed    = 80,               -- studs/sec for tween travel
+    swingInterval = 0.5,              -- seconds between collector swings
+    autoQuest     = true,
+    autoMob       = true,
+}
+
+-- ── Mob dodge tuning ──────────────────────────────────────────────────────────
+local MOB_RESPAWN       = 300   -- seconds between mob respawns
+local MOB_KILL_DURATION = 18    -- max seconds to stay in region before giving up
+local MOB_ORBIT_RADIUS  = 7     -- stud radius of dodge circle
+local MOB_ORBIT_SPEED   = 1.6   -- radians/sec around the orbit
+local MOB_TWEEN_STEP    = 0.4   -- seconds per dodge step
+
+-- ─────────────────────────────────────────────────────────────────────────────
+
+local running = true
+_G.AutoFarmStop = function() running = false _G.AutoFarmStop = nil end
+
+local function getData()     return DataMod:GetData() end
+local function isConverting() local e = getData().Ephemeral return e and e.Converting == true end
+local function getStorage()  return getData().Storage  or 0 end
+local function getCapacity() return getData().Capacity or 660000 end
+
+-- ── Travel helpers ────────────────────────────────────────────────────────────
+local activeTween = nil
+local function cancelTween()
+    if activeTween then activeTween:Cancel() activeTween = nil end
+end
+
+local function tweenTo(pos, speed)
+    cancelTween()
+    local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    speed = speed or _G.FarmConfig.tweenSpeed
+    local t = TweenService:Create(
+        hrp,
+        TweenInfo.new((hrp.Position - pos).Magnitude / speed, Enum.EasingStyle.Linear),
+        { CFrame = CFrame.new(pos) }
+    )
+    activeTween = t; t:Play()
+    local done = false
+    t.Completed:Connect(function() done = true activeTween = nil end)
+    while not done and running do task.wait(0.05) end
+end
+
+local function pathfindTo(pos)
+    local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    local hum = player.Character and player.Character:FindFirstChild("Humanoid")
+    if not hrp or not hum then return end
+    local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+    if not pcall(function() path:ComputeAsync(hrp.Position, pos) end)
+        or path.Status ~= Enum.PathStatus.Success then
+        tweenTo(pos); return
+    end
+    for _, wp in ipairs(path:GetWaypoints()) do
+        if not running then break end
+        if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+        hum:MoveTo(wp.Position)
+        local reached, conn = false, nil
+        conn = hum.MoveToFinished:Connect(function() reached = true conn:Disconnect() end)
+        local t = 0
+        while not reached and running do task.wait(0.1) t += 0.1 if t > 3 then break end end
+        if not reached then conn:Disconnect() end
+    end
+end
+
+local function travelTo(pos, forcePathfind)
+    if forcePathfind then
+        pathfindTo(pos)
+    elseif _G.FarmConfig.travelMethod == "Tween" then
+        tweenTo(pos)
+    else
+        pathfindTo(pos)
+    end
+end
+
+-- ── World helpers ─────────────────────────────────────────────────────────────
+local function getFieldPart(name)
+    local f = workspace:FindFirstChild("Fields")
+    return f and f:FindFirstChild(name)
+end
+
+local function getHiveNameplate()
+    local d  = getData()
+    local hn = (d.Ephemeral and d.Ephemeral.Hive) or "Hive6"
+    local hive = workspace.Hives and workspace.Hives:FindFirstChild(hn)
+    return hive and hive:FindFirstChild("Nameplate")
+end
+
+local function getNpcPos(name)
+    local npc = workspace.NPCs and workspace.NPCs:FindFirstChild(name)
+    local pp  = npc and npc.PrimaryPart
+    return pp and pp.Position
+end
+
+-- ── Quest field helpers ───────────────────────────────────────────────────────
+local COLOR_FIELDS = { Red = {}, Blue = {}, White = {} }
+for name, data in pairs(SharedFields.Fields or {}) do
+    if     data.Type == "Red"   then table.insert(COLOR_FIELDS.Red,   name)
+    elseif data.Type == "Blue"  then table.insert(COLOR_FIELDS.Blue,  name)
+    elseif data.Type == "White" then table.insert(COLOR_FIELDS.White, name) end
+end
+
+local function getQuestTargetField(q)
+    for _, c in ipairs(q.Challenge or {}) do
+        if c.Challenge == "CollectField" and (c.Amount or 0) < c.Target and getFieldPart(c.Field) then
+            return c.Field
+        end
+        if c.Challenge == "CollectType" and (c.Amount or 0) < c.Target then
+            for _, f in ipairs(COLOR_FIELDS[c.Type] or {}) do
+                if getFieldPart(f) then return f end
+            end
+        end
+    end
+end
+
+-- ── Mob system ────────────────────────────────────────────────────────────────
+-- Spawn positions (from workspace.MobSpawns)
+local MOB_SPAWNS = {}
+do
+    local msf = workspace:FindFirstChild("MobSpawns")
+    if msf then
+        for _, s in ipairs(msf:GetChildren()) do
+            MOB_SPAWNS[s.Name] = s.Position
+        end
+    end
+end
+
+-- Region data (from workspace.MobRegions — invisible attack zones)
+local MOB_REGION = {}
+do
+    local mrFolder = workspace:FindFirstChild("MobRegions")
+    if mrFolder then
+        for _, model in ipairs(mrFolder:GetChildren()) do
+            local part = model:FindFirstChildWhichIsA("BasePart")
+            if part then
+                MOB_REGION[model.Name] = { center = part.Position, size = part.Size }
+            end
+        end
+    end
+end
+
+-- Match spawn name ("PoppyCaterpillar") to region name ("Poppy")
+local function getMobRegion(spawnName)
+    for regionName, region in pairs(MOB_REGION) do
+        local prefix = regionName:gsub(" ", "")
+        if spawnName:sub(1, #prefix) == prefix then return region end
+    end
+    return nil
+end
+
+local function getReadyMobs()
+    local d   = getData()
+    local now = os.time()
+    local ready = {}
+    for name, ts in pairs(d.Mobs or {}) do
+        if (now - ts) >= MOB_RESPAWN and MOB_SPAWNS[name] then
+            table.insert(ready, { name = name, pos = MOB_SPAWNS[name], region = getMobRegion(name) })
+        end
+    end
+    local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        table.sort(ready, function(a, b)
+            return (hrp.Position - a.pos).Magnitude < (hrp.Position - b.pos).Magnitude
+        end)
+    end
+    return ready
+end
+
+-- ── Mob dodge loop ────────────────────────────────────────────────────────────
+local killingMob = false
+
+local function killMobWithDodge(mob)
+    killingMob = true
+    local spawnPos = mob.pos
+    local region   = mob.region
+    local y        = spawnPos.Y + 2
+
+    -- Clamp orbit radius to fit inside the region
+    local radius = MOB_ORBIT_RADIUS
+    if region then
+        local maxR = math.min(region.size.X, region.size.Z) * 0.4
+        radius = math.min(radius, maxR)
+    end
+
+    -- Keep positions inside the region bounds
+    local function clampToRegion(pos)
+        if not region then return pos end
+        local c  = region.center
+        local hs = region.size * 0.45  -- 45% of half-size to stay well inside
+        return Vector3.new(
+            math.clamp(pos.X, c.X - hs.X, c.X + hs.X),
+            pos.Y,
+            math.clamp(pos.Z, c.Z - hs.Z, c.Z + hs.Z)
+        )
+    end
+
+    local startTime  = tick()
+    local angle      = 0
+    local prevKillTs = (getData().Mobs or {})[mob.name] or 0
+
+    while running and killingMob do
+        -- Server registered the kill when the timestamp changes
+        local curKillTs = (getData().Mobs or {})[mob.name] or 0
+        if curKillTs ~= prevKillTs then break end
+
+        -- Timeout fallback
+        if tick() - startTime > MOB_KILL_DURATION + 10 then break end
+
+        -- Next orbit position
+        angle = angle + MOB_ORBIT_SPEED * MOB_TWEEN_STEP
+        local nextPos = clampToRegion(Vector3.new(
+            spawnPos.X + math.cos(angle) * radius,
+            y,
+            spawnPos.Z + math.sin(angle) * radius
+        ))
+
+        -- Short tween to that position
+        local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            local stepDist = (hrp.Position - nextPos).Magnitude
+            local stepTime = math.clamp(stepDist / 25, 0.15, MOB_TWEEN_STEP)
+            cancelTween()
+            local t = TweenService:Create(
+                hrp,
+                TweenInfo.new(stepTime, Enum.EasingStyle.Linear),
+                { CFrame = CFrame.new(nextPos) }
+            )
+            activeTween = t; t:Play()
+            local done = false
+            t.Completed:Connect(function() done = true activeTween = nil end)
+            local waited = 0
+            while not done and running do
+                task.wait(0.05); waited += 0.05
+                if waited > stepTime + 0.1 then break end
+            end
+        else
+            task.wait(MOB_TWEEN_STEP)
+        end
+
+        -- Swing collector while dodging
+        local eq = getData().Equipped or {}
+        if eq.Collector then
+            pcall(function() Network:Fire("UseEquipment", "Collector", eq.Collector) end)
+        end
+    end
+
+    killingMob = false
+end
+
+-- ── Field patrol waypoints ────────────────────────────────────────────────────
+local function buildWaypoints(fn)
+    local part = getFieldPart(fn); if not part then return {} end
+    local c  = part.Position
+    local s  = part.Size
+    local hw = s.X * 0.4
+    local hd = s.Z * 0.4
+    local y  = c.Y + 3
+    local pts = {}
+
+    if _G.FarmConfig.patternMode == "Zigzag" then
+        for i = 0, 4 do
+            local z = c.Z - hd + (i / 4) * hd * 2
+            table.insert(pts, Vector3.new(i % 2 == 0 and c.X - hw or c.X + hw, y, z))
+            table.insert(pts, Vector3.new(i % 2 == 0 and c.X + hw or c.X - hw, y, z))
+        end
+    elseif _G.FarmConfig.patternMode == "Circle" then
+        for i = 0, 11 do
+            local a = (i / 12) * math.pi * 2
+            table.insert(pts, Vector3.new(c.X + math.cos(a) * hw * 0.8, y, c.Z + math.sin(a) * hd * 0.8))
+        end
+    elseif _G.FarmConfig.patternMode == "Grid" then
+        for r = 0, 2 do for cl = 0, 2 do
+            table.insert(pts, Vector3.new(c.X - hw + (cl / 2) * hw * 2, y, c.Z - hd + (r / 2) * hd * 2))
+        end end
+    else -- Random
+        for _ = 1, 10 do
+            table.insert(pts, Vector3.new(
+                c.X + (math.random() * 2 - 1) * hw,
+                y,
+                c.Z + (math.random() * 2 - 1) * hd
+            ))
+        end
+    end
+    return pts
+end
+
+local function getNearbyTokens(fn)
+    local tf   = workspace:FindFirstChild("Tokens")
+    local part = getFieldPart(fn)
+    if not tf or not part then return {} end
+    local c   = part.Position
+    local hs  = part.Size * 0.6
+    local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    local list = {}
+    for _, t in ipairs(tf:GetChildren()) do
+        if t:IsA("BasePart") and t.Name == player.Name then
+            local p = t.Position
+            if math.abs(p.X - c.X) <= hs.X and math.abs(p.Z - c.Z) <= hs.Z then
+                table.insert(list, { dist = hrp and (hrp.Position - p).Magnitude or 0, pos = p })
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    return list
+end
+
+local function trySwing()
+    local eq = getData().Equipped or {}
+    if eq.Collector then
+        pcall(function() Network:Fire("UseEquipment", "Collector", eq.Collector) end)
+    end
+end
+
+-- ── Bubble coroutine ──────────────────────────────────────────────────────────
+task.spawn(function()
+    while running do
+        task.wait(0.15)
+        if not _G.FarmConfig.autoBubble then continue end
+        local ui = player.PlayerGui:FindFirstChild("UI"); if not ui then continue end
+        for _, c in ipairs(ui:GetChildren()) do
+            if c:IsA("Frame") and c.ZIndex == 87387382 then
+                pcall(function() Network:Fire("ConversionMinigame", 10) end)
+                pcall(function() c:Destroy() end)
+            end
+        end
+    end
+end)
+
+-- ── Quest interaction ─────────────────────────────────────────────────────────
+-- Uses Quests.Speaking as the loop signal — DO NOT reset it manually.
+-- Chat() sets Speaking=true; game sets it false when dialogue ends.
+local doingQuest  = false
+local questCooldown = {}
+
+local function runQuestInteraction(npcName)
+    doingQuest = true
+
+    -- Travel to NPC (slow tween, retry until within 6 studs)
+    for _ = 1, 8 do
+        if not running then break end
+        local npcPos = getNpcPos(npcName); if not npcPos then break end
+        local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp then break end
+        if (hrp.Position - npcPos).Magnitude <= 6 then break end
+        tweenTo(npcPos, 30)
+        task.wait(0.1)
+    end
+
+    -- Abort if still too far
+    local npcPos = getNpcPos(npcName)
+    local hrp    = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    local dist   = (hrp and npcPos) and (hrp.Position - npcPos).Magnitude or 999
+    if dist > 10 then
+        questCooldown[npcName] = tick() + 30
+        doingQuest = false
+        return
+    end
+
+    -- Flush any already-open dialogue first
+    if Quests.Speaking then
+        for _ = 1, 30 do
+            if not Quests.Speaking then break end
+            pcall(function() Quests.AdvanceChat() end)
+            task.wait(0.35)
+        end
+        task.wait(0.3)
+    end
+
+    -- Open fresh dialogue
+    pcall(function() Quests.Chat(npcName) end)
+    task.wait(0.5)
+
+    -- Advance until Speaking goes false (dialogue ended = quest submitted/claimed)
+    for _ = 1, 40 do
+        if not Quests.Speaking then break end
+        pcall(function() Quests.AdvanceChat() end)
+        task.wait(0.35)
+    end
+
+    questCooldown[npcName] = tick() + 15
+    task.wait(0.5)
+    doingQuest = false
+end
+
+-- ── GUI ───────────────────────────────────────────────────────────────────────
+local sg = Instance.new("ScreenGui")
+sg.Name = "AutoFarmGUI"; sg.ResetOnSpawn = false
+sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; sg.Parent = player.PlayerGui
+
+local fr = Instance.new("Frame")
+fr.Size = UDim2.new(0, 320, 0, 390); fr.Position = UDim2.new(0, 10, 0, 10)
+fr.BackgroundColor3 = Color3.fromRGB(20, 20, 30); fr.BorderSizePixel = 0
+fr.Active = true; fr.Draggable = true; fr.Parent = sg
+Instance.new("UICorner", fr).CornerRadius = UDim.new(0, 8)
+
+local function lbl(tx, x, y, w, h, sz, col, par)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(0, w, 0, h); l.Position = UDim2.new(0, x, 0, y)
+    l.BackgroundTransparency = 1; l.Text = tx
+    l.TextColor3 = col or Color3.fromRGB(220, 220, 220)
+    l.TextScaled = false; l.TextSize = sz or 13; l.Font = Enum.Font.GothamBold
+    l.TextXAlignment = Enum.TextXAlignment.Center; l.Parent = par or fr; return l
+end
+local function btn(tx, x, y, w, h, bg, par)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, w, 0, h); b.Position = UDim2.new(0, x, 0, y)
+    b.BackgroundColor3 = bg or Color3.fromRGB(60, 60, 80); b.BorderSizePixel = 0
+    b.Text = tx; b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextScaled = false; b.TextSize = 12; b.Font = Enum.Font.GothamBold
+    b.Parent = par or fr; Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5); return b
+end
+
+-- Title bar
+local tb = Instance.new("Frame")
+tb.Size = UDim2.new(1, 0, 0, 36); tb.BackgroundColor3 = Color3.fromRGB(255, 180, 0)
+tb.BorderSizePixel = 0; tb.Parent = fr
+Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 8)
+local fx = Instance.new("Frame")  -- square off bottom of title bar
+fx.Size = UDim2.new(1, 0, 0, 10); fx.Position = UDim2.new(0, 0, 1, -10)
+fx.BackgroundColor3 = Color3.fromRGB(255, 180, 0); fx.BorderSizePixel = 0; fx.Parent = tb
+lbl("🐝  Beekeepers Auto Farm  v4.6", 0, 0, 320, 36, 14, Color3.fromRGB(30, 20, 0), tb)
+
+local statusL = lbl("Status: initializing...", 10, 44, 300, 18, 12, Color3.fromRGB(100, 255, 100))
+local nectarL = lbl("Nectar: --",             10, 62, 300, 18, 12, Color3.fromRGB(255, 200,  80))
+
+local function setStatus(s) if statusL then statusL.Text = "Status: " .. s end end
+local function updNectar()
+    if nectarL then
+        local s, c = getStorage(), getCapacity()
+        nectarL.Text = string.format("Nectar: %.1fk / %.1fk  (%d%%)", s/1000, c/1000, math.floor(s/c*100))
+    end
+end
+
+-- Field selector
+local fields = {
+    "Daffodil Field","Sunflower Field","Rose Field","Clover Field","Mushroom Field",
+    "Bamboo Field","Strawberry Field","Pineapple Field","Coconut Field","Poppy Plot",
+    "Blue Mushroom Field","Bellflower Field","Daisy Field","Glow Mushroom Field","Red Mushroom Field",
+}
+local fi = 1
+for i, f in ipairs(fields) do if f == _G.FarmConfig.targetField then fi = i end end
+local fdL = lbl(_G.FarmConfig.targetField, 55, 84, 190, 20, 12, Color3.fromRGB(255, 220, 100))
+local bL  = btn("◀", 10,  84, 42, 20, Color3.fromRGB(50, 50, 70))
+local bR  = btn("▶", 268, 84, 42, 20, Color3.fromRGB(50, 50, 70))
+lbl("FIELD", 10, 86, 60, 16, 11, Color3.fromRGB(150, 150, 180))
+bL.MouseButton1Click:Connect(function()
+    fi = ((fi - 2) % #fields) + 1; _G.FarmConfig.targetField = fields[fi]; fdL.Text = fields[fi]
+end)
+bR.MouseButton1Click:Connect(function()
+    fi = (fi % #fields) + 1; _G.FarmConfig.targetField = fields[fi]; fdL.Text = fields[fi]
+end)
+
+-- Travel mode
+lbl("TRAVEL (hive/other)",       10, 112, 200, 16, 11, Color3.fromRGB(150, 150, 180))
+lbl("field always uses pathfinding", 10, 126, 300, 14, 10, Color3.fromRGB(100, 100, 120))
+local twB = btn("Tween",       10,  141, 143, 24, Color3.fromRGB(0, 120, 255))
+local pfB = btn("Pathfinding", 165, 141, 145, 24, Color3.fromRGB(50, 50, 70))
+local function updTr()
+    local t = _G.FarmConfig.travelMethod == "Tween"
+    twB.BackgroundColor3 = t     and Color3.fromRGB(0, 120, 255) or Color3.fromRGB(50, 50, 70)
+    pfB.BackgroundColor3 = not t and Color3.fromRGB(0, 120, 255) or Color3.fromRGB(50, 50, 70)
+end
+twB.MouseButton1Click:Connect(function() _G.FarmConfig.travelMethod = "Tween";       updTr() end)
+pfB.MouseButton1Click:Connect(function() _G.FarmConfig.travelMethod = "Pathfinding"; updTr() end)
+updTr()
+
+-- Patrol pattern
+lbl("PATROL PATTERN", 10, 173, 150, 16, 11, Color3.fromRGB(150, 150, 180))
+local pats = {"Zigzag","Circle","Grid","Random"}
+local pi = 1
+for i, p in ipairs(pats) do if p == _G.FarmConfig.patternMode then pi = i end end
+local pdL = lbl(_G.FarmConfig.patternMode, 55, 191, 190, 20, 12, Color3.fromRGB(180, 255, 180))
+local ppL = btn("◀", 10,  191, 42, 20, Color3.fromRGB(50, 50, 70))
+local ppR = btn("▶", 268, 191, 42, 20, Color3.fromRGB(50, 50, 70))
+ppL.MouseButton1Click:Connect(function()
+    pi = ((pi - 2) % #pats) + 1; _G.FarmConfig.patternMode = pats[pi]; pdL.Text = pats[pi]
+end)
+ppR.MouseButton1Click:Connect(function()
+    pi = (pi % #pats) + 1; _G.FarmConfig.patternMode = pats[pi]; pdL.Text = pats[pi]
+end)
+
+-- Toggle buttons
+lbl("OPTIONS", 10, 219, 60, 16, 11, Color3.fromRGB(150, 150, 180))
+local function tog(label, x, y, get, set)
+    local b = btn(label..": "..(get() and "ON" or "OFF"), x, y, 94, 22,
+        get() and Color3.fromRGB(0, 160, 80) or Color3.fromRGB(120, 40, 40))
+    b.MouseButton1Click:Connect(function()
+        set(not get())
+        b.Text = label..": "..(get() and "ON" or "OFF")
+        b.BackgroundColor3 = get() and Color3.fromRGB(0, 160, 80) or Color3.fromRGB(120, 40, 40)
+    end)
+end
+tog("Auto Swing", 10,  235, function() return _G.FarmConfig.autoSwing  end, function(v) _G.FarmConfig.autoSwing  = v end)
+tog("Tokens",    110,  235, function() return _G.FarmConfig.autoToken  end, function(v) _G.FarmConfig.autoToken  = v end)
+tog("Bubbles",   210,  235, function() return _G.FarmConfig.autoBubble end, function(v) _G.FarmConfig.autoBubble = v end)
+tog("Auto Quest",  10, 261, function() return _G.FarmConfig.autoQuest  end, function(v) _G.FarmConfig.autoQuest  = v end)
+tog("Auto Mob",   110, 261, function() return _G.FarmConfig.autoMob    end, function(v) _G.FarmConfig.autoMob    = v end)
+
+local enB = btn("✅  ENABLED", 10, 295, 300, 28, Color3.fromRGB(0, 160, 80))
+enB.TextSize = 14
+enB.MouseButton1Click:Connect(function()
+    _G.FarmConfig.enabled = not _G.FarmConfig.enabled
+    enB.Text = _G.FarmConfig.enabled and "✅  ENABLED" or "⏸  PAUSED"
+    enB.BackgroundColor3 = _G.FarmConfig.enabled and Color3.fromRGB(0, 160, 80) or Color3.fromRGB(100, 100, 0)
+end)
+
+local qL  = lbl("Quests: checking...", 10, 328, 300, 16, 10, Color3.fromRGB(180, 180, 220))
+local mL  = lbl("Mobs: checking...",   10, 344, 300, 16, 10, Color3.fromRGB(220, 180, 180))
+local hpL = lbl("HP: --",              10, 360, 300, 16, 10, Color3.fromRGB(255, 120, 120))
+
+-- ── Main loop ─────────────────────────────────────────────────────────────────
+local wpList = {}; local wpIdx = 1
+local lastSwing = 0; local lastTokenScan = 0
+local convertCooldown = 0; local postConvertWait = 0
+
+local function rebuildWaypoints()
+    wpList = buildWaypoints(_G.FarmConfig.targetField); wpIdx = 1
+end
+rebuildWaypoints()
+
+task.spawn(function()
+    while running do
+        task.wait(0.25)
+        if not _G.FarmConfig.enabled then continue end
+
+        local d   = getData()
+        local st  = d.Storage  or 0
+        local cap = d.Capacity or 660000
+        local pct = st / cap
+        local converting = d.Ephemeral and d.Ephemeral.Converting == true
+        local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        local hum = player.Character and player.Character:FindFirstChild("Humanoid")
+        if not hrp then continue end
+
+        updNectar()
+
+        -- HP display
+        if hpL and hum then
+            local hp  = math.floor(hum.Health)
+            local mhp = math.floor(hum.MaxHealth)
+            local col = hp > 75 and Color3.fromRGB(100, 255, 100)
+                     or hp > 40 and Color3.fromRGB(255, 220,   0)
+                     or              Color3.fromRGB(255,  80,  80)
+            hpL.TextColor3 = col
+            hpL.Text = string.format("HP: %d / %d", hp, mhp)
+        end
+
+        -- Info labels
+        do
+            local inc, com = 0, 0
+            for _, q in pairs(d.Quests or {}) do
+                if q.Complete then com += 1 else inc += 1 end
+            end
+            if qL then qL.Text = string.format("Quests: %d active, %d ready to turn in", inc, com) end
+            local rm  = #getReadyMobs()
+            local tot = 0; for _ in pairs(d.Mobs or {}) do tot += 1 end
+            if mL then mL.Text = string.format("Mobs: %d/%d ready", rm, tot) end
+        end
+
+        -- Post-convert wait
+        if tick() < postConvertWait then
+            setStatus("post-convert wait ⏳ (" .. math.floor(postConvertWait - tick() + 0.5) .. "s)")
+            continue
+        end
+        if convertCooldown > 0 and not converting and pct < 0.3 then
+            postConvertWait = tick() + 3; convertCooldown = 0; continue
+        end
+        if converting then
+            setStatus("converting 🍯 (" .. math.floor(pct * 100) .. "%)")
+            continue
+        end
+        if doingQuest  then setStatus("doing quest interaction... 📜"); continue end
+        if killingMob  then setStatus("dodging mob... ⚔️");             continue end
+
+        -- Auto quest turnin
+        if _G.FarmConfig.autoQuest then
+            for npcName, ql in pairs(d.Questlines or {}) do
+                local q = d.Quests and d.Quests[ql.Subquest]
+                if q and q.Complete and tick() > (questCooldown[npcName] or 0) then
+                    doingQuest = true
+                    local cn   = npcName
+                    task.spawn(function()
+                        setStatus("quest turnin: " .. cn .. " 📜")
+                        runQuestInteraction(cn)
+                        setStatus("quest done ✅")
+                    end)
+                    break
+                end
+            end
+        end
+        if doingQuest then setStatus("doing quest interaction... 📜"); continue end
+
+        -- Quest field redirect
+        if _G.FarmConfig.autoQuest then
+            for _, ql in pairs(d.Questlines or {}) do
+                local q = d.Quests and d.Quests[ql.Subquest]
+                if q and not q.Complete then
+                    local tf = getQuestTargetField(q)
+                    if tf and tf ~= _G.FarmConfig.targetField then
+                        local curOk = false
+                        for _, ql2 in pairs(d.Questlines or {}) do
+                            local q2 = d.Quests and d.Quests[ql2.Subquest]
+                            if q2 and not q2.Complete and getQuestTargetField(q2) == _G.FarmConfig.targetField then
+                                curOk = true; break
+                            end
+                        end
+                        if not curOk then
+                            _G.FarmConfig.targetField = tf; fdL.Text = tf
+                            for i, f in ipairs(fields) do if f == tf then fi = i end end
+                            rebuildWaypoints()
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Auto mob (with dodge)
+        if _G.FarmConfig.autoMob and pct < _G.FarmConfig.fullThreshold and not killingMob then
+            local rm = getReadyMobs()
+            if #rm > 0 then
+                local mob  = rm[1]
+                local dist = (hrp.Position - mob.pos).Magnitude
+                if dist > 25 then
+                    setStatus("traveling to mob: " .. mob.name .. " 🐛")
+                    travelTo(mob.pos + Vector3.new(0, 2, 0), false)
+                else
+                    task.spawn(function()
+                        setStatus("⚔️ engaging " .. mob.name)
+                        killMobWithDodge(mob)
+                        setStatus("mob done ✅")
+                    end)
+                    while killingMob and running do task.wait(0.1) end
+                end
+                continue
+            end
+        end
+
+        -- Convert when full
+        if pct >= _G.FarmConfig.fullThreshold then
+            local np = getHiveNameplate()
+            if np then
+                local dist = (hrp.Position - np.Position).Magnitude
+                if dist > 10 then
+                    setStatus("traveling to hive 🍯")
+                    travelTo(np.Position + Vector3.new(0, 2, 0), false)
+                elseif tick() > convertCooldown and not isConverting() then
+                    setStatus("firing Convert 🍯")
+                    pcall(function() Network:Fire("Convert") end)
+                    convertCooldown = tick() + 3
+                else
+                    setStatus("waiting for conversion...")
+                end
+            end
+            continue
+        end
+
+        -- Travel to field if far away
+        local fp = getFieldPart(_G.FarmConfig.targetField)
+        if fp and (hrp.Position - fp.Position).Magnitude > 60 then
+            setStatus("traveling to field 🌸")
+            travelTo(fp.Position + Vector3.new(0, 3, 0), false)
+            rebuildWaypoints(); continue
+        end
+
+        -- Token collect
+        if _G.FarmConfig.autoToken and tick() - lastTokenScan > 1.5 then
+            lastTokenScan = tick()
+            local toks = getNearbyTokens(_G.FarmConfig.targetField)
+            if #toks > 0 and toks[1].dist > 3 then
+                setStatus("collecting token 💎")
+                travelTo(toks[1].pos + Vector3.new(0, 2, 0), true)
+                continue
+            end
+        end
+
+        -- Patrol waypoints
+        if #wpList == 0 then rebuildWaypoints() end
+        local wp = wpList[wpIdx]
+        if wp then
+            if (hrp.Position - wp).Magnitude < 8 then
+                wpIdx = (wpIdx % #wpList) + 1
+            else
+                setStatus(string.format("farming %s [%s]  wp%d/%d",
+                    _G.FarmConfig.targetField:match("^(%a+)"),
+                    _G.FarmConfig.patternMode, wpIdx, #wpList))
+                travelTo(wp, true)
+            end
+        end
+
+        -- Auto swing
+        if _G.FarmConfig.autoSwing and tick() - lastSwing > _G.FarmConfig.swingInterval then
+            lastSwing = tick(); trySwing()
+        end
+    end
+    setStatus("stopped")
+end)
+
+print("AutoFarm v4.6 started — mob dodging enabled")
